@@ -1,38 +1,48 @@
-# Measures disk on CircleCI gen3 machine runners, to explain why SciPy's
-# `deploy` job (medium.gen3, attach_workspace at /tmp/build) fails with
-# "Disk quota exceeded" while `build_docs_dist` (large.gen3, attach at ~/)
-# attaches the same ~1.1 GiB workspace fine.
+# Replays SciPy's CircleCI docs pipeline as of scipy/scipy@cbeb90887c, to
+# measure disk use in `deploy` with real data.
 #
-# One `measure` job per resource class. Each, from its log:
-#   - shows the filesystems, sizes and quotas behind / , /tmp and ~
-#   - writes 1 GiB files to /tmp, then to ~, until a write fails, and
-#     reports how much fit and the error that stopped it
-#   - attaches a SciPy-sized workspace at /tmp/build, as `deploy` does
+# Kept from SciPy's .circleci/config.yml: image, resource classes, working
+# directories, every build_scipy / build_docs_dist step, every workspace
+# persist/attach, and deploy's upload script.
+#
+# Changed, and why:
+#   - build_scipy clones scipy/scipy at `scipy_sha` instead of `checkout`
+#     (this repo is not SciPy). Full clone, like `checkout`.
+#   - deploy: no add_ssh_keys (SciPy's deploy key is not in this project);
+#     devdocs is cloned over https (public); no `git push`. The clone, copy,
+#     `git add` and commit all still run, so disk use is the same.
+#   - deploy runs on any branch (SciPy: main only).
+#   - run_benchmarks and refguide_check are left out: they neither persist to
+#     the workspace nor feed deploy.
+#   - Added, read-only: `probe` steps that print disk usage.
 
 version: 2.1
 
-parameters:
-  # The repo layer in SciPy is ~1.0 GiB compressed. Random data does not
-  # compress, so this sets the download size.
-  repo_random_mib:
-    type: integer
-    default: 1024
-  # Compresses to almost nothing: adds to the unpacked size only. SciPy's
-  # unpacked size is unknown; raise this to test larger unpacked layers.
-  repo_zeros_mib:
-    type: integer
-    default: 2048
-  # SciPy's built HTML is ~284 MiB.
-  html_random_mib:
-    type: integer
-    default: 300
+orbs:
+  # https://circleci.com/developer/orbs/orb/prefix-dev/pixi
+  # check content of the orb when updating the version
+  pixi: prefix-dev/pixi@0.1.0
 
-# Same image as SciPy's .circleci/config.yml (gen3 needs the `current` tag).
-_machine: &machine
+parameters:
+  scipy_sha:
+    type: string
+    default: cbeb90887cc95b6bf76c7f7c9b3aa8cfcbb7afeb
+
+# gen3 resource classes are only valid with the `current` tag, not a pinned
+# dated tag -- a pinned tag is rejected with "is not a valid resource class"
+_machine_image: &machine_image
+  image: ubuntu-2604:current
+
+# Aliases to reuse
+_defaults: &defaults
   machine:
-    image: ubuntu-2604:current
+    <<: *machine_image
+  # large.gen3 is 4 vCPU / 16 GiB; drop the `.gen3` suffix if it is unavailable
+  resource_class: large.gen3
+  working_directory: ~/repo
 
 commands:
+  # Added for measurement; reads only.
   probe:
     parameters:
       label:
@@ -41,87 +51,210 @@ commands:
       - run:
           name: probe (<< parameters.label >>)
           when: always
+          working_directory: ~/
           command: |
             set +e
-            echo "== CPU / memory"; nproc; free -h
-            echo "== df"; df -hT / /tmp "$HOME"
-            echo "== inode usage"; df -i / /tmp "$HOME"
-            echo "== mounts backing /tmp and ~"; findmnt -T /tmp; findmnt -T "$HOME"
-            echo "== block devices"; lsblk
-            echo "== quotas"
-            if command -v quota >/dev/null; then quota -vs; else echo "quota not installed"; fi
-            echo "== workspace dirs"
-            du -sh /tmp/build /tmp/workspace-layer-* 2>/dev/null
+            echo "== memory"; free -h
+            echo "== df"; df -hT / /tmp
+            echo "== sizes"
+            du -sh ~/repo ~/repo/.git ~/repo/build ~/repo/build-install \
+                   ~/repo/doc/build/html ~/repo/devdocs ~/repo/devdocs/.git \
+                   /tmp/build /tmp/build/repo /tmp/build/html ~/html \
+                   /tmp/workspace-layer-* 2>/dev/null
             true
 
-  fill:
-    parameters:
-      dir:
-        type: string
+  check-skip:
     steps:
       - run:
-          name: fill << parameters.dir >> with 1 GiB files until a write fails
-          no_output_timeout: 30m
+          name: Check-skip
           command: |
-            set +e
-            dir="<< parameters.dir >>/fill-test"
-            mkdir -p "$dir"
-            i=0
-            # cap at 500 GiB so an unexpectedly huge disk cannot run forever
-            while [ $i -lt 500 ]; do
-              if ! dd if=/dev/zero of="$dir/f$i" bs=64M count=16 conv=fsync status=none 2>"$dir.err"; then
-                echo "write failed after $i full GiB files:"; cat "$dir.err"
-                break
-              fi
-              i=$((i+1)); echo "$i GiB written"
-            done
-            echo "== total written to $dir (bytes)"; du -sb "$dir"
-            df -hT / /tmp "$HOME"
-            rm -rf "$dir" "$dir.err"
-            true
+            if [ ! -d "scipy" ]; then
+              echo "Build was not run due to skip, exiting job ${CIRCLE_JOB} for PR ${CIRCLE_PULL_REQUEST}."
+              circleci-agent step halt;
+            fi
+
+            export git_log=$(git log --max-count=1 --pretty=format:"%B" | tr "\n" " ")
+            echo "Got commit message:"
+            echo "${git_log}"
+            if [[ -v CIRCLE_PULL_REQUEST ]] && ([[ "$git_log" == *"[skip circle]"* ]] || [[ "$git_log" == *"[circle skip]"* ]] || [[ "$git_log" == *"[lint only]"* ]] || [[ "$git_log" == *"[skip ci]"* ]]); then
+              echo "Skip detected, exiting job ${CIRCLE_JOB} for PR ${CIRCLE_PULL_REQUEST}."
+              circleci-agent step halt;
+            fi
+
+  merge:
+    steps:
+      - run:
+          name: merge with upstream
+          command: |
+            echo $(git log -1 --pretty=%B) | tee gitlog.txt
+            echo ${CI_PULL_REQUEST//*pull\//} | tee merge.txt
+            if [[ $(cat merge.txt) != "" ]]; then
+              echo "Merging $(cat merge.txt)";
+              git remote add upstream https://github.com/scipy/scipy.git;
+              git pull --ff-only upstream "refs/pull/$(cat merge.txt)/merge";
+              git fetch upstream main;
+            fi
 
 jobs:
-  # Two dirs persisted together: one layer the size of SciPy's repo + html
-  make_workspace:
-    <<: *machine
-    resource_class: large.gen3
+# Build SciPy from source
+  build_scipy:
+    <<: *defaults
+    environment:
+      CCACHE_DIR: /home/circleci/.ccache
+      CCACHE_MAXSIZE: "1G"
     steps:
+      # replaces `checkout`
       - run:
-          name: create repo/ and html/
+          name: clone scipy/scipy at << pipeline.parameters.scipy_sha >>
+          working_directory: ~/
           command: |
-            mkdir -p ~/repo ~/html
-            head -c << pipeline.parameters.repo_random_mib >>M /dev/urandom > ~/repo/random.bin
-            head -c << pipeline.parameters.repo_zeros_mib >>M /dev/zero > ~/repo/zeros.bin
-            head -c << pipeline.parameters.html_random_mib >>M /dev/urandom > ~/html/random.bin
-            du -sh ~/repo ~/html
+            rm -rf ~/repo
+            git clone https://github.com/scipy/scipy.git ~/repo
+            cd ~/repo
+            git checkout -B main << pipeline.parameters.scipy_sha >>
+      - check-skip
+      - merge
+
+      - pixi/pixi_setup:
+          env: "build"
+
+      - run:
+          name: update submodules
+          command: |
+            git submodule init
+            git submodule update
+
+      - run:
+          name: ccache cache key (one new cache per day)
+          command: date +%F > .ccache-date
+
+      - restore_cache:
+          keys:
+              - ccache-{{ .Branch }}-{{ checksum ".ccache-date" }}
+              - ccache-{{ .Branch }}-
+              - ccache-main-
+              - ccache-
+
+      - run:
+          name: clear ccache stats
+          command: pixi exec ccache --zero-stats
+
+      - run:
+          name: build SciPy
+          # -j 4 matches the vCPUs; spin's default counts *physical* cores, which
+          # a 4-vCPU VM may report as 2
+          command: pixi run build -j 4
+
+      - run:
+          name: ccache performance
+          command: pixi exec ccache -s
+
+      - save_cache:
+          key: ccache-{{ .Branch }}-{{ checksum ".ccache-date" }}
+          paths:
+            - ~/.ccache
+
+      # every downstream job restores this from cache; shipping it in the
+      # workspace as well makes those restores collide file-by-file
+      - run:
+          name: drop the pixi env from the workspace
+          command: rm -rf ~/repo/.pixi
+
+      - probe:
+          label: before persist
+
       - persist_to_workspace:
           root: ~/
-          paths: [repo, html]
+          paths:
+            # not "." -- that would also ship ~/.ccache, which is separately
+            # cached and unused downstream
+            - repo
 
-  measure:
-    <<: *machine
-    parameters:
-      rc:
-        type: string
-    resource_class: << parameters.rc >>
+# Build docs and distribution-ready tree
+  build_docs_dist:
+    <<: *defaults
+    steps:
+      - attach_workspace:
+          at: ~/
+
+      - check-skip
+      - pixi/pixi_setup:
+          env: "docs"
+
+      - run:
+          name: build docs
+          no_output_timeout: 25m
+          # `spin docs` sets SPHINXOPTS="-W -j auto"; on a VM `auto` is the 4 vCPUs
+          # tee: the check below greps this file, and greps clean if it is absent
+          command: pixi run --skip-deps docs doc-dist 2>&1 | tee sphinx_log.txt
+
+      - run:
+          name: Check sphinx log for warnings (which are treated as errors)
+          when: always
+          command: |
+            ! grep "^.* WARNING: .*$" sphinx_log.txt
+
+      - store_artifacts:
+          path: doc/build/html
+          destination: html
+
+      - probe:
+          label: before persist
+
+      - persist_to_workspace:
+          root: doc/build
+          paths:
+            - html
+
+  deploy:
+    <<: *defaults
+    # a git clone and push; nothing here is CPU- or memory-bound
+    resource_class: medium.gen3
     steps:
       - probe:
           label: start
-      - fill:
-          dir: /tmp
-      - fill:
-          dir: $HOME
+
       - attach_workspace:
           at: /tmp/build
+
       - probe:
           label: after attach
 
+      # add_ssh_keys omitted: SciPy's deploy key is not in this project
+
+      - run:
+          name: upload (without the push)
+          command: |
+            set -e;
+            mkdir -p ~/.ssh
+            echo -e "Host *\nStrictHostKeyChecking no" > ~/.ssh/config
+            chmod og= ~/.ssh/config
+            # https: public, so no key needed; same contents as the ssh URL
+            git clone https://github.com/scipy/devdocs.git devdocs;
+            cd devdocs;
+            (git checkout --orphan tmp && git branch -D gh-pages || true);
+            git checkout --orphan gh-pages;
+            git reset --hard;
+            cp -R /tmp/build/html/. .;
+            touch .nojekyll;
+            git config --global user.email "scipy-circleci-bot@nomail";
+            git config --global user.name "scipy-circleci-bot";
+            git config --global push.default simple;
+            git add . > /dev/null;
+            git commit -m "Docs build of $CIRCLE_SHA1";
+            # git push omitted
+
+      - probe:
+          label: end
+
 workflows:
-  measure:
+  version: 2
+  default:
     jobs:
-      - make_workspace
-      - measure:
-          requires: [make_workspace]
-          matrix:
-            parameters:
-              rc: [medium.gen3, large.gen3]
+      - build_scipy
+      - build_docs_dist:
+          requires:
+            - build_scipy
+      - deploy:
+          requires:
+            - build_docs_dist
