@@ -1,0 +1,127 @@
+# Measures disk on CircleCI gen3 machine runners, to explain why SciPy's
+# `deploy` job (medium.gen3, attach_workspace at /tmp/build) fails with
+# "Disk quota exceeded" while `build_docs_dist` (large.gen3, attach at ~/)
+# attaches the same ~1.1 GiB workspace fine.
+#
+# One `measure` job per resource class. Each, from its log:
+#   - shows the filesystems, sizes and quotas behind / , /tmp and ~
+#   - writes 1 GiB files to /tmp, then to ~, until a write fails, and
+#     reports how much fit and the error that stopped it
+#   - attaches a SciPy-sized workspace at /tmp/build, as `deploy` does
+
+version: 2.1
+
+parameters:
+  # The repo layer in SciPy is ~1.0 GiB compressed. Random data does not
+  # compress, so this sets the download size.
+  repo_random_mib:
+    type: integer
+    default: 1024
+  # Compresses to almost nothing: adds to the unpacked size only. SciPy's
+  # unpacked size is unknown; raise this to test larger unpacked layers.
+  repo_zeros_mib:
+    type: integer
+    default: 2048
+  # SciPy's built HTML is ~284 MiB.
+  html_random_mib:
+    type: integer
+    default: 300
+
+# Same image as SciPy's .circleci/config.yml (gen3 needs the `current` tag).
+_machine: &machine
+  machine:
+    image: ubuntu-2604:current
+
+commands:
+  probe:
+    parameters:
+      label:
+        type: string
+    steps:
+      - run:
+          name: probe (<< parameters.label >>)
+          when: always
+          command: |
+            set +e
+            echo "== CPU / memory"; nproc; free -h
+            echo "== df"; df -hT / /tmp "$HOME"
+            echo "== inode usage"; df -i / /tmp "$HOME"
+            echo "== mounts backing /tmp and ~"; findmnt -T /tmp; findmnt -T "$HOME"
+            echo "== block devices"; lsblk
+            echo "== quotas"
+            if command -v quota >/dev/null; then quota -vs; else echo "quota not installed"; fi
+            echo "== workspace dirs"
+            du -sh /tmp/build /tmp/workspace-layer-* 2>/dev/null
+            true
+
+  fill:
+    parameters:
+      dir:
+        type: string
+    steps:
+      - run:
+          name: fill << parameters.dir >> with 1 GiB files until a write fails
+          no_output_timeout: 30m
+          command: |
+            set +e
+            dir="<< parameters.dir >>/fill-test"
+            mkdir -p "$dir"
+            i=0
+            # cap at 500 GiB so an unexpectedly huge disk cannot run forever
+            while [ $i -lt 500 ]; do
+              if ! dd if=/dev/zero of="$dir/f$i" bs=64M count=16 conv=fsync status=none 2>"$dir.err"; then
+                echo "write failed after $i full GiB files:"; cat "$dir.err"
+                break
+              fi
+              i=$((i+1)); echo "$i GiB written"
+            done
+            echo "== total written to $dir (bytes)"; du -sb "$dir"
+            df -hT / /tmp "$HOME"
+            rm -rf "$dir" "$dir.err"
+            true
+
+jobs:
+  # Two dirs persisted together: one layer the size of SciPy's repo + html
+  make_workspace:
+    <<: *machine
+    resource_class: large.gen3
+    steps:
+      - run:
+          name: create repo/ and html/
+          command: |
+            mkdir -p ~/repo ~/html
+            head -c << pipeline.parameters.repo_random_mib >>M /dev/urandom > ~/repo/random.bin
+            head -c << pipeline.parameters.repo_zeros_mib >>M /dev/zero > ~/repo/zeros.bin
+            head -c << pipeline.parameters.html_random_mib >>M /dev/urandom > ~/html/random.bin
+            du -sh ~/repo ~/html
+      - persist_to_workspace:
+          root: ~/
+          paths: [repo, html]
+
+  measure:
+    <<: *machine
+    parameters:
+      rc:
+        type: string
+    resource_class: << parameters.rc >>
+    steps:
+      - probe:
+          label: start
+      - fill:
+          dir: /tmp
+      - fill:
+          dir: $HOME
+      - attach_workspace:
+          at: /tmp/build
+      - probe:
+          label: after attach
+
+workflows:
+  measure:
+    jobs:
+      - make_workspace
+      - measure:
+          requires: [make_workspace]
+          matrix:
+            parameters:
+              rc: [medium.gen3, large.gen3]
